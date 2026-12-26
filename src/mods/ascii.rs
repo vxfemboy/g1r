@@ -6,11 +6,21 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use tokio::fs::File;
-use tokio::io::AsyncBufReadExt;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::time::{self, Duration};
 
 const CHUNK_SIZE: usize = 4096;
+
+async fn is_long_art(reader: impl AsyncBufRead + Unpin) -> bool {
+    let mut lines = reader.lines();
+    for _ in 0..=500 {
+        // The send pass reports read errors after delivering any valid prefix.
+        if !matches!(lines.next_line().await, Ok(Some(_))) {
+            return false;
+        }
+    }
+    true
+}
 
 async fn send_ansi_art<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
@@ -18,17 +28,10 @@ async fn send_ansi_art<W: AsyncWriteExt + Unpin>(
     pump_delay: u64,
     channel: &str,
 ) -> Result<(), Box<dyn Error>> {
-    let file = File::open(file_path).await?;
-    let reader = BufReader::new(file);
-    let mut lines = reader.lines();
-
-    let mut line_count = 0;
-    let lines_stream = &mut lines;
-    while let Ok(Some(_)) = lines_stream.next_line().await {
-        line_count += 1;
-    }
     let mut pump_delay = Duration::from_millis(pump_delay);
-    if line_count > 500 && pump_delay < Duration::from_millis(100) {
+    if pump_delay < Duration::from_millis(100)
+        && is_long_art(BufReader::new(File::open(file_path).await?)).await
+    {
         pump_delay = Duration::from_millis(100);
     }
     let file = File::open(file_path).await?;
@@ -208,6 +211,19 @@ mod tests {
     use super::*;
     use std::env;
     use std::process;
+
+    #[tokio::test]
+    async fn preflight_stops_after_501_valid_lines() {
+        let mut art = b"x\r\n".repeat(500);
+        assert!(!is_long_art(&art[..]).await, "500 lines keep the set delay");
+        art.push(0xff);
+        assert!(!is_long_art(&art[..]).await, "invalid data is not a line");
+        art.pop();
+        art.extend_from_slice("猫\ntail".as_bytes());
+        let mut input = &art[..];
+        assert!(is_long_art(&mut input).await, "line 501 triggers the delay");
+        assert_eq!(input, b"tail", "preflight should leave the rest unread");
+    }
 
     #[test]
     fn lists_art_and_directories() -> io::Result<()> {
